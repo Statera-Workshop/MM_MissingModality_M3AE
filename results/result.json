@@ -1,0 +1,17 @@
+{
+ "name": "mm_m3ae",
+ "group": "MM_A",
+ "stage": "S-train",
+ "verdict": "pass",
+ "reason": "converged, above the reference",
+ "metric": "mean test mAP (RGB-D, RGB only, depth only)",
+ "value": 0.7468,
+ "chance": 0.6763,
+ "first10_loss": 0.44596,
+ "last10_loss": 0.19597,
+ "gpu_h": 0.009,
+ "gpu": "0",
+ "seed": 777,
+ "date": "2026-12-22 13:37",
+ "notes": "M3AE (Liu et al. 2023): masked multimodal autoencoding with random modality dropping (patch mask 50 %), a learned substitute input for a missing modality (model inversion), then fine-tuning with random missing modalities; the logged S loss is the fine-tuning stage; 3000 train / 1000 test frames, presence [0.8880000114440918, 0.23399999737739563, 0.1550000011920929]; per condition [0.799, 0.763, 0.679], reference [0.886, 0.696, 0.447]; seed 777"
+}
