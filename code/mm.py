@@ -42,7 +42,22 @@ NOTES = {
              "codes, depth patches -> 256), a random visible token budget across modalities, encoder-decoder "
              "transformer predicting the discrete tokens of masked patches",
 }
-MISS = ("moddrop", "mmformer", "m3ae")
+NOTES.update({
+    "moddrop_pp": "ModDrop++ (Liu et al. 2022): ModDrop late fusion + dynamic filter scaling (an MLP of the "
+                  "modality-presence code scales every channel of both encoders' last stage) + intra-subject "
+                  "co-training (each sample also seen with both modalities; MSE between the missing-modality "
+                  "and the detached full-modality probabilities, weight 1)",
+    "hemis": "HeMIS (Havaei et al. 2016): modality-specific encoders, abstraction layer = mean and variance of the "
+             "present modalities' feature maps (variance 0 with one modality), fusion conv + head",
+    "u_hved": "U-HVED (Dorent et al. 2019) reduced: per-modality Gaussian encoders (128-d), product of experts with "
+              "an N(0, 1) prior over the present modalities, sampled latent -> classification head + "
+              "decoders reconstructing both modalities at 1/8 resolution; loss BCE + reconstruction + 1e-3 KL",
+    "rfnet": "RFNet (Ding et al. 2021) reduced: modality-specific encoders, region-aware fusion - per-location "
+             "softmax weights over the present modalities from a 1x1 conv on each map - plus auxiliary heads on "
+             "each present modality (weight 0.5, shared-weight regulariser)",
+})
+MISS = ("moddrop", "mmformer", "m3ae", "moddrop_pp", "hemis", "u_hved", "rfnet")
+MISS_B = ("moddrop_pp", "hemis", "u_hved", "rfnet")
 H, W, NC = 96, 320, 3
 
 
@@ -77,6 +92,82 @@ class LateFusion(nn.Module):                                       # ModDrop
         a = self.fr(rgb).mean((2, 3)) * has[:, :1]
         b = self.fd(dep).mean((2, 3)) * has[:, 1:]
         return self.head(torch.cat([a, b], 1))
+
+
+class ModDropPP(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fr, self.fd = enc_cnn(3), enc_cnn(1)
+        self.film = nn.Sequential(nn.Linear(2, 64), nn.ReLU(), nn.Linear(64, 256))
+        self.head = nn.Linear(256, NC)
+
+    def forward(self, rgb, dep, has):
+        sc = 1 + torch.tanh(self.film(has))
+        a = (self.fr(rgb) * sc[:, :128, None, None]).mean((2, 3)) * has[:, :1]
+        b = (self.fd(dep) * sc[:, 128:, None, None]).mean((2, 3)) * has[:, 1:]
+        return self.head(torch.cat([a, b], 1)), 0
+
+
+class HeMIS(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fr, self.fd = enc_cnn(3), enc_cnn(1)
+        self.fuse = nn.Sequential(nn.Conv2d(256, 128, 3, 1, 1), nn.BatchNorm2d(128), nn.ReLU())
+        self.head = nn.Linear(128, NC)
+
+    def forward(self, rgb, dep, has):
+        f = torch.stack([self.fr(rgb), self.fd(dep)], 1)                       # B 2 C H W
+        w = has[:, :, None, None, None]
+        n = w.sum(1).clamp_min(1)
+        mu = (f * w).sum(1) / n
+        var = (((f - mu[:, None]) ** 2) * w).sum(1) / n
+        return self.head(self.fuse(torch.cat([mu, var], 1)).mean((2, 3))), 0
+
+
+class UHVED(nn.Module):
+    def __init__(self, z=128):
+        super().__init__()
+        self.fr, self.fd = enc_cnn(3), enc_cnn(1)
+        self.qr, self.qd = nn.Linear(128, 2 * z), nn.Linear(128, 2 * z)
+        self.head = nn.Linear(z, NC)
+        self.dec = nn.Sequential(nn.Linear(z, 128 * 3 * 10), nn.ReLU(), nn.Unflatten(1, (128, 3, 10)),
+                                 nn.ConvTranspose2d(128, 64, 4, 2, 1), nn.ReLU(), nn.ConvTranspose2d(64, 4, 4, 2, 1))
+
+    def forward(self, rgb, dep, has):
+        mr, lr = self.qr(self.fr(rgb).mean((2, 3))).chunk(2, 1)
+        md, ld = self.qd(self.fd(dep).mean((2, 3))).chunk(2, 1)
+        pr, pd = torch.exp(-lr) * has[:, :1], torch.exp(-ld) * has[:, 1:]
+        prec = 1 + pr + pd                                                       # N(0, 1) prior expert
+        mu = (mr * pr + md * pd) / prec
+        var = 1 / prec
+        z = mu + torch.randn_like(mu) * var.sqrt() if self.training else mu
+        out = self.head(z)
+        if not self.training:
+            return out, 0
+        rec = self.dec(z)
+        tgt = torch.cat([F.adaptive_avg_pool2d(rgb, (12, 40)), F.adaptive_avg_pool2d(dep, (12, 40))], 1)
+        kl = 0.5 * (var + mu ** 2 - 1 - var.log()).sum(1).mean()
+        return out, F.mse_loss(rec, tgt) + 1e-3 * kl
+
+
+class RFNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fr, self.fd = enc_cnn(3), enc_cnn(1)
+        self.ar, self.ad = nn.Conv2d(128, 1, 1), nn.Conv2d(128, 1, 1)
+        self.head = nn.Linear(128, NC)
+        self.aux = nn.Linear(128, NC)
+
+    def forward(self, rgb, dep, has):
+        a, b = self.fr(rgb), self.fd(dep)
+        lg = torch.cat([self.ar(a), self.ad(b)], 1)
+        lg = lg.masked_fill(has[:, :, None, None] == 0, -1e4)
+        w = F.softmax(lg, 1)
+        fused = w[:, :1] * a + w[:, 1:] * b
+        out = self.head(fused.mean((2, 3)))
+        if not self.training:
+            return out, 0
+        return out, [self.aux(a.mean((2, 3))), self.aux(b.mean((2, 3)))]
 
 
 def tblock(d, n):
@@ -197,7 +288,8 @@ def main():
     rng = np.random.default_rng(s)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     m = a.model
-    run = make_run(f"mm_{m}", "MM_A", "S-train", a.max_min)
+    run = make_run(f"mmb_{m}" if m in MISS_B else f"mm_{m}", "MM_B" if m in MISS_B else "MM_A", "S-train",
+                   a.max_min)
     try:
         z = np.load(DATA / "kmm.npz")
     except FileNotFoundError as e:
@@ -239,7 +331,8 @@ def main():
                 d = sub_d.expand(len(d), -1, -1, -1)
             r = r * (h[:, :1, None, None] if sub is None else 1)
             d = d * (h[:, 1:, None, None] if sub is None else 1)
-            out.append(torch.sigmoid(net(r, d, h)).cpu())
+            o_ = net(r, d, h)
+            out.append(torch.sigmoid(o_[0] if isinstance(o_, tuple) else o_).cpu())
         net.train()
         return torch.cat(out).numpy()
 
@@ -273,7 +366,33 @@ def main():
     if m in MISS:
         ref_net = train_sup(EarlyFusion().to(dev), False, a.steps)
         ref, ref_v = eval_missing(ref_net)
-        if m == "moddrop":
+        if m in MISS_B:
+            net = {"moddrop_pp": ModDropPP, "hemis": HeMIS, "u_hved": UHVED, "rfnet": RFNet}[m]().to(dev)
+            opt = torch.optim.AdamW(net.parameters(), 3e-4, weight_decay=1e-4)
+            for k in range(a.steps):
+                r, d, y = batch()
+                h = rand_has(len(y))
+                out, aux = net(r * h[:, :1, None, None], d * h[:, 1:, None, None], h)
+                loss = F.binary_cross_entropy_with_logits(out, y)
+                if m == "moddrop_pp":
+                    full, _ = net(r, d, torch.ones_like(h))
+                    loss = loss + F.binary_cross_entropy_with_logits(full, y) + \
+                        F.mse_loss(torch.sigmoid(out), torch.sigmoid(full).detach())
+                elif m == "u_hved":
+                    loss = loss + aux
+                elif m == "rfnet":
+                    loss = loss + 0.5 * (F.binary_cross_entropy_with_logits(aux[0], y, reduction="none").mean(1) *
+                                         h[:, 0] + F.binary_cross_entropy_with_logits(aux[1], y, reduction="none")
+                                         .mean(1) * h[:, 1]).mean()
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                if k % 25 == 0:
+                    run.log(k, loss=loss.item())
+                if run.out_of_time():
+                    break
+            val, vals = eval_missing(net)
+        elif m == "moddrop":
             net = train_sup(LateFusion().to(dev), True, a.steps, log=True)
             val, vals = eval_missing(net)
         elif m == "mmformer":
